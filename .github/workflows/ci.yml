@@ -8,6 +8,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A passing run on main deploys itself, so no job gets a token that could push.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -78,8 +82,8 @@ jobs:
       - name: Stage the paths the units reference
         run: |
           sudo useradd --system --shell /usr/sbin/nologin aemetbot
-          sudo mkdir -p /opt/aemet-avisos-bot/deploy /opt/aemet-avisos-bot/.venv/bin
-          sudo cp deploy/update.sh /opt/aemet-avisos-bot/deploy/update.sh
+          sudo mkdir -p /opt/aemet-avisos-bot/.venv/bin
+          sudo install -m 755 deploy/update.sh /usr/local/sbin/aemet-avisos-bot-update.sh
           sudo ln -s "$(command -v python3)" /opt/aemet-avisos-bot/.venv/bin/python
 
       - name: Verify the systemd units
@@ -88,3 +92,35 @@ jobs:
             deploy/aemet-avisos-bot.service \
             deploy/aemet-avisos-bot-update.service \
             deploy/aemet-avisos-bot-update.timer
+
+  deploy:
+    # A push to main that passes every job above deploys itself. Pull requests,
+    # other branches and forks never reach the server.
+    name: deploy
+    needs: [test, lockfiles, docker, deploy-scripts]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      github.repository == 'jaimebg/aemet-avisos-bot'
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 15
+    # One deployment at a time; a queued run waits rather than racing.
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    steps:
+      - name: Trigger the deployment on the server
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          REMOTE_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          install -m 700 -d ~/.ssh
+          (umask 077 && printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key)
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The key is pinned to a forced command on the server, so the
+          # argument below is ignored: it can only start this bot's updater.
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o ConnectTimeout=30 \
+            -o StrictHostKeyChecking=yes "$REMOTE_USER@$HOST" deploy

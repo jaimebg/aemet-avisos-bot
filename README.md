@@ -163,16 +163,24 @@ The unit runs as the unprivileged `aemetbot` user, restarts automatically on fai
 
 ### Updating a running deployment
 
-`deploy/update.sh` moves the server from the version it is running to the tip of the deployment branch. You run it when you want the update; nothing deploys on its own.
+`deploy/update.sh` moves the server from the version it is running to the tip of the deployment branch. It runs as a oneshot unit, started by CI on every push to `main` (see [Deploying on push](#deploying-on-push)), by a timer, or by hand.
 
 Install it once, alongside the unit above:
 
 ```bash
-sudo cp deploy/aemet-avisos-bot-update.service /etc/systemd/system/
+src=$(mktemp -d)
+git clone --depth 1 https://github.com/jaimebg/aemet-avisos-bot.git "$src"
+less "$src/deploy/update.sh"   # you are about to let root run this
+sudo install -o root -g root -m 755 "$src/deploy/update.sh" /usr/local/sbin/aemet-avisos-bot-update.sh
+sudo install -o root -g root -m 644 "$src/deploy/aemet-avisos-bot-update.service" /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
-Then deploy whenever you like:
+The unit runs that root-owned copy, not the script in `/opt/aemet-avisos-bot`. It runs as root, and `aemetbot` can write to that checkout: running it from there would let anyone who broke into the bot take over the server at the next update. That is also why the files come from a fresh clone. **Never install them from the checkout**, where even `git status` can be made to lie.
+
+The price is that a deploy doesn't update the updater: when `deploy/update.sh` or the unit changes, run this block again. Do it too if your unit still points to `/opt/aemet-avisos-bot/deploy/update.sh`, before you turn on deploying on push, because the old script waits for the deploy job that starts it.
+
+To deploy by hand:
 
 ```bash
 sudo systemctl start aemet-avisos-bot-update.service   # deploy now
@@ -183,16 +191,32 @@ Each run fetches the branch and stops there unless there is something to do. Whe
 
 The last fully deployed commit is recorded in the git ref `refs/deploy/current`, written only after the restart succeeds. A run that fails half-way therefore doesn't count as done: the next run tries the whole deployment again.
 
-It is deliberately conservative and **fails closed**. An unreachable GitHub API, a commit with no CI results, a red build, or a checkout that has diverged locally all leave the running version alone rather than guessing. A run that finds nothing new prints nothing at all, so the journal only ever contains real deployments.
+It is deliberately conservative and **fails closed**. An unreachable GitHub API, a commit with no CI results, a red build, or a checkout that has diverged locally all leave the running version alone rather than guessing. An unreachable API also fails the unit, so you know to run it again. A run that finds nothing new prints nothing at all, so the journal only ever contains real deployments.
 
-Because the server pulls, it never accepts an inbound connection for deployment and GitHub holds no credentials for it.
+#### Deploying on push
 
-#### Making it automatic
-
-A timer ships alongside the service and is **not enabled by default**. Enabling it turns the manual step above into a check every five minutes:
+The `deploy` job in [`ci.yml`](.github/workflows/ci.yml) runs after every other job passes on a push to `main`, and connects over SSH to start the unit above. It holds no power beyond that: its key is pinned on the server to a single forced command, and sudo lets that account start this one unit and nothing else.
 
 ```bash
-sudo cp deploy/aemet-avisos-bot-update.timer /etc/systemd/system/
+# On the server, once. `ghdeploy` is a dedicated account with no other use.
+sudo useradd -r -m -s /bin/bash ghdeploy
+sudo install -o ghdeploy -g ghdeploy -m 700 -d /home/ghdeploy/.ssh
+echo 'command="sudo /usr/bin/systemctl start aemet-avisos-bot-update.service",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 AAAA… aemet-avisos-bot deploy' \
+  | sudo tee -a /home/ghdeploy/.ssh/authorized_keys
+echo 'ghdeploy ALL=(root) NOPASSWD: /usr/bin/systemctl start aemet-avisos-bot-update.service' \
+  | sudo tee -a /etc/sudoers.d/ghdeploy
+```
+
+The repository needs four secrets: `DEPLOY_SSH_KEY` (the private half of that key), `DEPLOY_HOST`, `DEPLOY_USER` and `DEPLOY_KNOWN_HOSTS` (the server's `known_hosts` line, so the job refuses to talk to any other machine). In a fork, also change the repository name in the job's `if` and in `API_REPO`, or the job is always skipped.
+
+The updater still checks CI itself, skipping only the `deploy` job that is running it. So two quick pushes cannot ship an untested commit: if the branch tip has moved on to a commit whose tests are still running, the earlier deploy leaves the server alone and the later one ships it.
+
+#### Deploying on a timer
+
+If you would rather give GitHub no credentials at all, a timer ships alongside the service and is **not enabled by default**. The server then checks for updates every five minutes and accepts no inbound connection:
+
+```bash
+sudo install -o root -g root -m 644 "$src/deploy/aemet-avisos-bot-update.timer" /etc/systemd/system/   # $src: the fresh clone from above
 sudo systemctl daemon-reload
 sudo systemctl enable --now aemet-avisos-bot-update.timer
 
@@ -204,7 +228,7 @@ Change the interval by editing `OnUnitActiveSec` in the timer file. Nothing else
 
 #### Configuration
 
-Tune either mode with a drop-in (`sudo systemctl edit aemet-avisos-bot-update.service`):
+Tune the updater with a drop-in (`sudo systemctl edit aemet-avisos-bot-update.service`):
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -214,6 +238,7 @@ Tune either mode with a drop-in (`sudo systemctl edit aemet-avisos-bot-update.se
 | `RUN_AS` | Account owning the checkout | `aemetbot` |
 | `API_REPO` | `owner/name` used for the CI lookup | `jaimebg/aemet-avisos-bot` |
 | `REQUIRE_GREEN_CI` | Set to `0` to deploy without consulting CI | `1` |
+| `DEPLOY_CHECK` | Name of the CI job that triggers the updater. Its workflow is what counts as CI; the job itself is skipped | `deploy` |
 
 The updater runs as root so it can restart the unit, and drops to `RUN_AS` for every write to the checkout — git refuses to work in a repository owned by another user, so all of its commands go through that account.
 
