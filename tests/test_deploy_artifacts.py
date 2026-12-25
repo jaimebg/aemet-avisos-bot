@@ -46,6 +46,14 @@ def test_update_unit_runs_a_copy_the_service_account_cannot_write():
     assert not update["ExecStart"].startswith(bot["WorkingDirectory"])
 
 
+def test_root_does_not_read_the_env_file_for_the_bot():
+    # systemd opens EnvironmentFile= as root. The account owns that directory,
+    # so it could swap .env for a link to another service's secrets and find
+    # them in its own environment. config.py loads the file instead.
+    assert "EnvironmentFile" not in _service(f"{SERVICE}.service")
+    assert "\nload_dotenv()\n" in (ROOT / "config.py").read_text()
+
+
 def test_deploy_job_waits_for_every_other_job_and_only_runs_on_main():
     jobs = set(re.findall(r"^  ([\w-]+):$", CI.read_text().split("\njobs:\n")[1], re.M))
     deploy = _deploy_job()

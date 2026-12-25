@@ -149,6 +149,7 @@ cd /opt/aemet-avisos-bot
 python -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
+chmod 600 .env
 # edit .env and drop in your TELEGRAM_TOKEN
 
 sudo useradd -r -s /usr/sbin/nologin aemetbot
